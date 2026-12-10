@@ -30,26 +30,40 @@
 # BEFORE: ldconfig NETWORKING
 # REQUIRE: FILESYSTEMS
 
-. /etc/rc.subr 
+. /etc/rc.subr
 name=mount_uzip
 start_cmd=do_mount_uzip
 stop_cmd=do_unmount
-: ${unionfs_maxfiles:=65536}
 
 #
-# The unionfs binary (filesystems/unionfs pkg, fuse3-based) and its
-# libfuse3 dependency live inside the uzip image. By the time the union
-# is mounted, the uzip is already available read-only under
-# /unionfs/usr/local, so run it from there with an explicit library
-# path (ldconfig has not been run at this point).
+# The merge of the ro uzip image and the rw directory onto /usr/local is
+# done with the in-kernel unionfs(4) (mount -t unionfs), not the fuse3
+# filesystems/unionfs port: unionfs.ko ships as a standard loadable
+# module on a stock GENERIC kernel, so this needs no custom kernel build
+# and no extra package.
 #
-# NOTE: fuse3 removed the fuse2 options "nonempty" and "use_ino" -
-# do not add them back here. The mountpoint is always empty anyway
-# (a fresh directory created by the setup's commit step).
+# unionfs(4) is a 2-argument stacking primitive: whichever path is given
+# as "uniondir" is both the mountpoint and (by default) becomes the
+# lower layer, using whatever is already mounted there. The uzip image
+# itself is still mounted read-only at /unionfs/usr/local exactly as
+# before (nothing else - the live/pre-install symlink in
+# nomadbsd-setup(1), the exclude list in nomadbsd-install-gui, and
+# nomadbsd-reset's rollback - needs to keep referring to that path), so
+# to make /usr/local itself the lower layer it is first re-exposed there
+# read-only with a cheap nullfs bind, and the rw directory is unioned on
+# top of that:
+#   mount -t nullfs -o ro /unionfs/usr/local /usr/local
+#   mount -t unionfs -o copymode=transparent,noatime "${rwdir}" /usr/local
 #
-path_unionfs="/unionfs/usr/local/bin/unionfs"
-path_unionfs_libs="/unionfs/usr/local/lib"
-: ${mount_uzip_unionfs_opts:="cow,max_files=${unionfs_maxfiles},allow_other,suid,kernel_cache"}
+# copymode=transparent is required, not the default "traditional": it
+# copies the lower layer's real mode/ownership onto a file or directory
+# when it is first copied up to the rw layer, instead of traditional
+# mode's "owned by whoever ran the mount, 0777 & ~umask" default (the
+# mount here always runs as root at boot, which would otherwise leave
+# newly-shadowed /usr/local entries owned by root with world-writable
+# directories).
+#
+: ${mount_uzip_unionfs_opts:="copymode=transparent,noatime"}
 
 spinner_pid=-1
 
@@ -57,6 +71,16 @@ is_zfs_root()
 {
 	local rootfs=$(mount -p | awk '$2 == "/" {print $3}')
 	[ "${rootfs}" = "zfs" ]
+}
+
+#
+# True if fstype is the topmost (last-mounted) filesystem at the given
+# path. mount -p lists one line per stacked mount sharing a mountpoint,
+# in mount order, so take the last match rather than the first.
+#
+fstype_at()
+{
+	[ "$(mount -p | awk -v p="$1" '$2 == p {v=$3} END{print v}')" = "$2" ]
 }
 
 #
@@ -104,7 +128,14 @@ do_mount_unionfs()
 {
 	local rwdir
 
-	if (mount | grep -q ' /usr/local '); then
+	if fstype_at /usr/local unionfs; then
+		return
+	fi
+	if [ -L /usr/local ]; then
+		# Still the live/pre-install symlink to /unionfs/usr/local
+		# (see nomadbsd-setup's commit step, which replaces it with
+		# a real directory once there is somewhere writable to
+		# union with) - nothing to mount yet.
 		return
 	fi
 	if is_zfs_root; then
@@ -117,29 +148,30 @@ do_mount_unionfs()
 		fi
 		[ ! -d "${rwdir}" ] && mkdir -p "${rwdir}"
 	fi
-	if (! kldstat -q -n fusefs); then
-		kldload fusefs || \
-		    echo "${name}: failed to load fusefs.ko" >&2
+	if (! kldstat -q -n unionfs); then
+		kldload unionfs || \
+		    echo "${name}: failed to load unionfs.ko" >&2
 	fi
-	if [ ! -x "${path_unionfs}" ]; then
-		echo "${name}: ${path_unionfs} not found;" \
-		    "/usr/local will stay read-only" >&2
-		return
+	if ! fstype_at /usr/local nullfs; then
+		mount -t nullfs -o ro /unionfs/usr/local /usr/local || \
+		    { echo "${name}: failed to bind /unionfs/usr/local" \
+		          "onto /usr/local" >&2; return; }
 	fi
-	LD_LIBRARY_PATH="${path_unionfs_libs}" "${path_unionfs}" \
-	    -o "${mount_uzip_unionfs_opts}" \
-	    "${rwdir}"=RW:/unionfs/usr/local=RO /usr/local
+	mount -t unionfs -o "${mount_uzip_unionfs_opts}" "${rwdir}" /usr/local || \
+	    echo "${name}: failed to mount unionfs on /usr/local" >&2
 	service ldconfig start
 }
 
 do_unmount()
 {
-	if (mount | grep -q ' /usr/local '); then
+	if fstype_at /usr/local unionfs; then
 		echo "Unmounting /usr/local ..."
+		umount -f /usr/local
+	fi
+	if fstype_at /usr/local nullfs; then
 		umount -f /usr/local
 	fi
 }
 
 load_rc_config $name
 run_rc_command "$1"
-
