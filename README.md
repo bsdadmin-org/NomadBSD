@@ -17,9 +17,9 @@
 NomadBSD is a persistent live system for flash drives, based on FreeBSD.
 
 ## New in This Fork
-* **FreeBSD 15.1.** Built on the stock 15.1 GENERIC kernel, the base
-  system's fusefs(5), and the packaged fusefs-unionfs, replacing the
-  custom kernel and forked FUSE module that no longer work on 15.x.
+* **FreeBSD 15.1.** Built on the stock 15.1 GENERIC kernel and the base
+  system's unionfs(4), replacing the custom kernel and forked
+  FUSE-based union filesystem that no longer work on 15.x.
 * **Automatic HiDPI scaling.** The display's physical DPI is read from
   its EDID (never guessed from resolution alone) and the desktop is scaled
   to match: no scaling below 135 DPI, larger fonts from 135 to 169 DPI,
